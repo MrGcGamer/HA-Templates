@@ -1,0 +1,232 @@
+blueprint:
+  name: Home Connect Dishwasher Progress Notification
+  description: >-
+    Shows the running program as a Live Activity (iOS) / Live Update (Android) on the
+    Lock Screen, and sends notifications when the dishwasher finishes, needs attention,
+    or runs low on salt or rinse aid. For the Home Connect Direct integration.
+  homeassistant:
+    min_version: 2026.7.0
+  domain: automation
+  input:
+    progress_entity:
+      name: Program Progress Entity
+      description: The program progress sensor (should end with '_program_progress').
+      selector:
+        entity:
+          domain: sensor
+          integration: homeconnect_ws
+    operation_state_entity:
+      name: Operation State Entity
+      description: The operation state sensor (should end with '_operation_state').
+      selector:
+        entity:
+          domain: sensor
+          integration: homeconnect_ws
+          device_class: enum
+    phase_entity:
+      name: Program Phase Entity
+      description: The program phase sensor (should end with '_program_phase').
+      selector:
+        entity:
+          domain: sensor
+          integration: homeconnect_ws
+          device_class: enum
+    alert_entities:
+      name: Alert Entities
+      description: >-
+        Sensors to be warned about: any of the ones ending in '_message', '_salt'
+        and '_rinse_aid'.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            domain: sensor
+            integration: homeconnect_ws
+            device_class: enum
+    notify_device:
+      name: Notification Device
+      description: The device to send notifications to.
+      selector:
+        device:
+          integration: mobile_app
+    percent_every:
+      name: Progress Notification Frequency
+      description: >-
+        Refresh the Live Activity every N percent of completion, besides at every new
+        phase. Low values risk iOS throttling the push updates.
+      default: "10"
+      selector:
+        select:
+          options:
+            - "1"
+            - "2"
+            - "5"
+            - "10"
+            - "20"
+    dashboard_url:
+      name: Dashboard URL (Optional)
+      description: The path to open when the notification is clicked (e.g., '/dashboard-example/example', not the full URL).
+      default: ""
+
+# queued, not single: "finished" must not be dropped while a progress update runs
+mode: queued
+max: 10
+max_exceeded: silent
+
+variables:
+  progress_entity: !input progress_entity
+  operation_state_entity: !input operation_state_entity
+  phase_entity: !input phase_entity
+  percent_every: !input percent_every
+  dashboard_url: !input dashboard_url
+  dishwasher_device: "{{ device_id(progress_entity) }}"
+  device_name: "{{ device_attr(dishwasher_device, 'name') | default('Dishwasher', true) }}"
+  notification_group: "{{ device_name | slugify }}"
+  live_tag: "{{ notification_group }}_program"
+  operation_state: "{{ states(operation_state_entity) }}"
+  progress: "{{ states(progress_entity) | int(0) }}"
+  # Not the active program: that one is already unknown when the state turns to finished
+  program: >-
+    {% set e = device_entities(dishwasher_device) | select('search', '_selected_program$') | first | default('') %}
+    {{ state_translated(e) if has_value(e) else 'Program' }}
+  # Counted from the sensor's last update, since it only updates every few minutes
+  end_ts: >-
+    {% set e = device_entities(dishwasher_device) | select('search', '_remaining_program_time$') | first | default('') %}
+    {% if has_value(e) %}
+      {% set seconds = {'s': 1, 'min': 60, 'h': 3600}[state_attr(e, 'unit_of_measurement')] %}
+      {{ (as_timestamp(states[e].last_updated) + states[e].state | float(0) * seconds) | int }}
+    {% else %}
+      0
+    {% endif %}
+
+# "to:" without a value: state changes only, not attribute changes
+triggers:
+  - trigger: state
+    id: progress
+    entity_id: !input progress_entity
+    to:
+  - trigger: state
+    id: state
+    entity_id: !input operation_state_entity
+    to:
+  - trigger: state
+    id: phase
+    entity_id: !input phase_entity
+    to:
+  - trigger: state
+    id: alert
+    entity_id: !input alert_entities
+    to:
+
+conditions: []
+
+actions:
+  # Program over, however it ended: end the Live Activity
+  - if:
+      - condition: template
+        value_template: >-
+          {{ trigger.id == 'state' and trigger.to_state.state not in
+             ['run', 'pause', 'actionrequired', 'unknown', 'unavailable'] }}
+    then:
+      - device_id: !input notify_device
+        domain: mobile_app
+        type: notify
+        message: clear_notification
+        data:
+          tag: "{{ live_tag }}"
+
+  - choose:
+      # Finished. The state only lasts seconds, so read it from the trigger
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ trigger.id == 'state' and trigger.to_state.state == 'finished'
+                 and trigger.from_state.state in ['run', 'pause', 'actionrequired'] }}
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "🍽️ {{ device_name }}"
+            message: "✅ {{ program }} has finished"
+            data:
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              group: "{{ notification_group }}"
+              channel: "{{ notification_group }}"
+              tag: "{{ notification_group }}_finished"
+              sticky: true
+              push:
+                interruption-level: time-sensitive
+
+      # Needs attention, stopped on an error, or a message / salt / rinse aid warning
+      - conditions:
+          - condition: template
+            value_template: >-
+              {{ trigger.from_state | default(none) is not none
+                 and trigger.from_state.state not in ['unknown', 'unavailable'] }}
+          # After a reconnect the alert sensors read none / full for a few seconds before
+          # the standing warning returns; the minute keeps that from alerting again
+          - condition: template
+            value_template: >-
+              {{ (trigger.id == 'state' and trigger.to_state.state in ['actionrequired', 'error'])
+                 or (trigger.id == 'alert'
+                     and trigger.to_state.state not in ['none', 'full', 'unknown', 'unavailable']
+                     and (trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds() > 60) }}
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "⚠️ {{ device_name }}"
+            message: >-
+              {{ trigger.to_state.name | replace(device_name, '') | trim }}: {{ state_translated(trigger.entity_id) }}
+            data:
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              group: "{{ notification_group }}"
+              channel: "{{ notification_group }}"
+              tag: "{{ trigger.entity_id | slugify }}"
+              sticky: true
+              push:
+                interruption-level: "{{ 'time-sensitive' if trigger.id == 'state' else 'active' }}"
+
+      # Live Activity / Live Update: one card, updated in place while running
+      - conditions:
+          - condition: template
+            value_template: "{{ operation_state in ['run', 'pause'] }}"
+          # Progress is throttled to every N%; state and phase changes always push, and so
+          # does running the actions by hand (no trigger ID)
+          - condition: template
+            value_template: >-
+              {{ trigger.id is not defined
+                 or trigger.id == 'state'
+                 or (trigger.id == 'phase' and trigger.to_state.state not in ['none', 'unknown', 'unavailable'])
+                 or (trigger.id == 'progress' and has_value(progress_entity)
+                     and trigger.to_state.state | int(0) // percent_every | int
+                         != trigger.from_state.state | int(0) // percent_every | int) }}
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "{{ device_name }}"
+            message: >-
+              {{ program }}
+              {%- if operation_state == 'pause' %} · Paused
+              {%- elif has_value(phase_entity) and states(phase_entity) != 'none' %} · {{ state_translated(phase_entity) }}
+              {%- endif %}
+            data:
+              tag: "{{ live_tag }}"
+              live_update: true
+              critical_text: "{{ progress }}%"
+              progress: "{{ progress }}"
+              progress_max: 100
+              progress_bar_direction: increasing
+              chronometer: "{{ operation_state == 'run' and end_ts | int(0) > 0 }}"
+              when: "{{ end_ts | int(0) }}"
+              notification_icon: mdi:dishwasher
+              notification_icon_color: "#03A9F4"
+              color: "#03A9F4"
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              alert_once: true
+              sticky: true
+              silent: "{{ trigger.id != 'state' }}"
