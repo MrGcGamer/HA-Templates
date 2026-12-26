@@ -1,0 +1,534 @@
+blueprint:
+  name: Elegoo Printer Progress Notification (v12)
+  description: >-
+    Shows print progress as a Live Activity (iOS) / Live Update (Android) on the
+    Lock Screen, and sends notifications for status changes and error states.
+    Optionally also when PrintHub's AI check flags a failing print.
+  author: Daniel Cherubini
+  homeassistant:
+    min_version: 2026.7.0
+  domain: automation
+  input:
+    percent_complete_entity:
+      name: Percent Complete Entity
+      description: The percent complete sensor for the Elegoo printer (look for entities ending in '_percent_complete').
+      selector:
+        entity:
+          domain: sensor
+          integration: elegoo_printer
+    print_status_entity:
+      name: Print Status Entity
+      description: The print status sensor (should end with '_print_status').
+      selector:
+        entity:
+          domain: sensor
+          integration: elegoo_printer
+          device_class: enum
+    current_status_entity:
+      name: Current Status Entity
+      description: The current status sensor (should end with '_current_status').
+      selector:
+        entity:
+          domain: sensor
+          integration: elegoo_printer
+          device_class: enum
+    error_status_reason_entity:
+      name: Error Status Reason Entity
+      description: The error status reason sensor (should end with '_current_print_error_status_reason').
+      selector:
+        entity:
+          domain: sensor
+          integration: elegoo_printer
+          device_class: enum
+    notify_device:
+      name: Notification Device
+      description: The device to send notifications to.
+      selector:
+        device:
+          integration: mobile_app
+    percent_every:
+      name: Progress Notification Frequency
+      description: >-
+        Refresh the Live Activity every N percent of completion.
+        10 updates at 10%, 20%, 30%…100% (default). 1 = every percent.
+        Low values risk iOS throttling the push updates.
+      default: "10"
+      selector:
+        select:
+          options:
+            - "1"
+            - "2"
+            - "5"
+            - "10"
+            - "20"
+    camera_every:
+      name: Camera Snapshot Frequency
+      description: >-
+        Also send a camera snapshot every N percent of completion. Keep it a multiple of the
+        progress notification frequency, since snapshots only go out with a progress update.
+      default: "10"
+      selector:
+        select:
+          options:
+            # All labelled: Home Assistant takes plain strings or label/value pairs, not a mix.
+            - label: "Off"
+              value: "0"
+            - label: "5"
+              value: "5"
+            - label: "10"
+              value: "10"
+            - label: "20"
+              value: "20"
+            - label: "25"
+              value: "25"
+            - label: "50"
+              value: "50"
+    camera_entity:
+      name: Printer Camera (Optional)
+      description: Override the default camera entity for the printer. Leave blank to use the default camera from the printer device.
+      default: ""
+      selector:
+        entity:
+          domain: camera
+    dashboard_url:
+      name: Dashboard URL (Optional)
+      description: The path to open when the notification is clicked (e.g., '/dashboard-example/example', not the full URL).
+      default: ""
+    enable_status_notifications:
+      name: Enable Status Change Notifications
+      description: Send notifications when printer status changes (e.g., homing, heating, etc.)
+      default: true
+      selector:
+        boolean:
+    ai_failing_entity:
+      name: PrintHub "Print failing" sensor (Optional)
+      description: >-
+        PrintHub's binary sensor that turns on when its AI check flags a failing print
+        (usually binary_sensor.printhub_print_failing). Leave blank to skip this notification.
+      default: ""
+      selector:
+        entity:
+          domain: binary_sensor
+          integration: mqtt
+    ai_frame_entity:
+      name: PrintHub "Flagged frame" image (Optional)
+      description: >-
+        PrintHub's image of the frame the AI check flagged (usually
+        image.printhub_flagged_frame), attached to the notification.
+      default: ""
+      selector:
+        entity:
+          domain: image
+          integration: mqtt
+
+# queued, not single: a failure alert must not be dropped while a progress update runs
+mode: queued
+max: 10
+max_exceeded: silent
+
+# The AI trigger needs the input itself; blueprint inputs reach triggers only this way.
+trigger_variables:
+  ai_failing_entity: !input ai_failing_entity
+
+variables:
+  percent_complete_entity: !input percent_complete_entity
+  notify_device: !input notify_device
+  percent_every: !input percent_every
+  camera_every: !input camera_every
+  camera_entity_input: !input camera_entity
+  dashboard_url: !input dashboard_url
+  enable_status_notifications: !input enable_status_notifications
+  print_status_entity: !input print_status_entity
+  current_status_entity: !input current_status_entity
+  error_status_reason_entity: !input error_status_reason_entity
+  ai_failing_entity: !input ai_failing_entity
+  ai_frame_entity: !input ai_frame_entity
+  # Get the device from the percent complete entity
+  printer_device: >-
+    {{ device_id(percent_complete_entity) }}
+  notification_group: >-
+    {{ device_attr(printer_device, 'name') | slugify }}
+  # Get other entities from the same device
+  end_time_entity: >-
+    {{ device_entities(printer_device) | select('search', '_end_time') |
+    first }}
+  file_name_entity: >-
+    {{ device_entities(printer_device) | select('search', '_file_name') |
+    first }}
+  current_layer_entity: >-
+    {{ device_entities(printer_device) | select('search', '_current_layer') |
+    first }}
+  total_layers_entity: >-
+    {{ device_entities(printer_device) | select('search', '_total_layers') |
+    first }}
+  live_tag: >-
+    {{ notification_group }}_print
+  cam_tag: >-
+    {{ notification_group }}_cam
+  end_ts: >-
+    {% set e = end_time_entity | default('', true) %}
+    {{ as_timestamp(states(e), 0) | int if '.' in e else 0 }}
+  camera_entity: >-
+    {{ (camera_entity_input
+        if camera_entity_input != ''
+        else (device_entities(printer_device) | select('match', '^camera\.') | first))
+       | default('', true) }}
+
+triggers:
+  - trigger: state
+    entity_id: !input percent_complete_entity
+  - trigger: state
+    entity_id: !input print_status_entity
+  - trigger: state
+    entity_id: !input current_status_entity
+  - trigger: state
+    entity_id: !input error_status_reason_entity
+  # PrintHub's AI check; never fires while its input is blank
+  - trigger: template
+    id: ai_failure
+    value_template: "{{ ai_failing_entity != '' and is_state(ai_failing_entity, 'on') }}"
+
+condition: []
+
+action:
+  - choose:
+      # PrintHub's AI check flagged the print
+      - conditions:
+          - condition: template
+            value_template: "{{ notify_device != '' }}"
+          - condition: template
+            value_template: "{{ trigger.id == 'ai_failure' }}"
+          # Not when PrintHub reconnects or Home Assistant restarts while an alert stands
+          - condition: template
+            value_template: >-
+              {{ trigger.from_state is not none
+                 and trigger.from_state.state not in ['unavailable', 'unknown'] }}
+        sequence:
+          # PrintHub publishes the reason and the frame just after the state
+          - delay: "00:00:03"
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "🚨 The print may have failed"
+            message: >-
+              {%- set job = state_attr(ai_failing_entity, 'job')
+                 or states(file_name_entity) | default('The print', true) -%}
+              {%- set owner = state_attr(ai_failing_entity, 'owner') -%}
+              {{ job }}{{ ' (' ~ owner ~ ')' if owner else '' }}: {{
+              state_attr(ai_failing_entity, 'reason') or 'flagged by the AI check' }}
+            data:
+              image: "{{ ('/api/image_proxy/' ~ ai_frame_entity) if ai_frame_entity != '' else '' }}"
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              group: "{{ notification_group }}"
+              channel: "{{ notification_group }}"
+              tag: "{{ notification_group }}_ai_failure"
+              sticky: true
+              alert_once: false
+              push:
+                interruption-level: time-sensitive
+
+      # Live Activity / Live Update: one card, updated in place while printing
+      - conditions:
+          - condition: template
+            value_template: "{{ notify_device != '' }}"
+          - condition: template
+            value_template: >-
+              {{ trigger.entity_id in [percent_complete_entity, current_status_entity] }}
+          - condition: template
+            value_template: "{{ states(percent_complete_entity) not in ['unknown', 'unavailable'] }}"
+          - condition: template
+            value_template: "{{ states(percent_complete_entity) | int(0) < 100 }}"
+          - condition: template
+            value_template: >-
+              {{ current_status_entity != none and states(current_status_entity) == 'printing' }}
+          # Percent changes are throttled to every N%; status changes always push
+          - condition: template
+            value_template: >-
+              {{ trigger.entity_id != percent_complete_entity
+                 or states(percent_complete_entity) | int(0) % (percent_every | int) == 0 }}
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "{{ device_attr(printer_device, 'name') | default('3D Printer', true) }}"
+            message: >-
+              {{ states(file_name_entity)|default('Unknown file', true) }} · Layer
+              {{ states(current_layer_entity)|default('?', true) }}/{{ states(total_layers_entity)|default('?', true) }}
+            data:
+              tag: "{{ live_tag }}"
+              live_update: true
+              critical_text: "{{ states(percent_complete_entity) | int(0) }}%"
+              progress: "{{ states(percent_complete_entity) | int(0) }}"
+              progress_max: 100
+              progress_bar_direction: increasing
+              chronometer: "{{ end_ts | int(0) > 0 }}"
+              when: "{{ end_ts | int(0) }}"
+              notification_icon: mdi:printer-3d-nozzle
+              notification_icon_color: "#03A9F4"
+              color: "#03A9F4"
+              url: "{{ dashboard_url }}"
+              alert_once: true
+              sticky: true
+              silent: "{{ trigger.entity_id == percent_complete_entity }}"
+          # Camera snapshot every camera_every percent
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ camera_entity != ''
+                     and camera_every | int(0) > 0
+                     and trigger.entity_id == percent_complete_entity
+                     and states(percent_complete_entity) | int(0) % (camera_every | int) == 0 }}
+            then:
+              - device_id: !input notify_device
+                domain: mobile_app
+                type: notify
+                title: >-
+                  📷 {{ device_attr(printer_device, 'name') | default('3D Printer', true) }}
+                  · {{ states(percent_complete_entity) | int(0) }}%
+                message: >-
+                  {{ states(file_name_entity)|default('Unknown file', true) }} · Layer
+                  {{ states(current_layer_entity)|default('?', true) }}/{{ states(total_layers_entity)|default('?', true) }}
+                data:
+                  # iOS: still thumbnail, live MJPEG stream when long-pressed
+                  entity_id: "{{ camera_entity }}"
+                  # Android: snapshot attachment (ignored on iOS when entity_id is set)
+                  image: "/api/camera_proxy/{{ camera_entity }}"
+                  tag: "{{ cam_tag }}"
+                  group: "{{ notification_group }}"
+                  url: "{{ dashboard_url }}"
+                  clickAction: "{{ dashboard_url }}"
+                  alert_once: true
+                  push:
+                    interruption-level: passive
+                    sound: none
+
+      # Print complete: end the Live Activity and camera notification, send the final one
+      - conditions:
+          - condition: template
+            value_template: "{{ notify_device != '' }}"
+          - condition: template
+            value_template: "{{ states(print_status_entity) == 'complete' }}"
+          - condition: or
+            conditions:
+              - condition: and
+                conditions:
+                  - condition: template
+                    value_template: "{{ trigger.entity_id == print_status_entity }}"
+                  - condition: template
+                    value_template: "{{ trigger.from_state.state != 'complete' }}"
+              - condition: and
+                conditions:
+                  - condition: template
+                    value_template: "{{ trigger.entity_id == percent_complete_entity }}"
+                  - condition: template
+                    value_template: "{{ states(percent_complete_entity) | int(0) == 100 }}"
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            message: clear_notification
+            data:
+              tag: "{{ live_tag }}"
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            message: clear_notification
+            data:
+              tag: "{{ cam_tag }}"
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "🎉 Print Complete!"
+            message: >-
+              ✅ {{ states(file_name_entity)|default('Print', true) }} has finished successfully
+            data:
+              image: "{{ ('/api/camera_proxy/' ~ camera_entity) if (camera_entity|default('', true)) != '' else '' }}"
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              group: "{{ notification_group }}"
+              channel: "{{ notification_group }}"
+              tag: "{{ notification_group }}_complete"
+              sticky: true
+              alert_once: true
+              push:
+                interruption-level: time-sensitive
+
+      # Cancelled print: end the Live Activity and camera notification
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.entity_id == print_status_entity }}"
+          - condition: template
+            value_template: "{{ notify_device != '' }}"
+          - condition: template
+            value_template: "{{ states(print_status_entity) in ['stopped', 'stopping'] }}"
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            message: clear_notification
+            data:
+              tag: "{{ live_tag }}"
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            message: clear_notification
+            data:
+              tag: "{{ cam_tag }}"
+
+      # Handle print status change notifications
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.entity_id == print_status_entity }}"
+          - condition: template
+            value_template: "{{ notify_device != '' }}"
+          - condition: template
+            value_template: "{{ enable_status_notifications }}"
+          - condition: template
+            value_template: >-
+              {{ states(print_status_entity) not in ['complete', 'stopped', 'stopping', 'idle', 'unknown', 'unavailable'] }}
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "Printer Status Update"
+            message: >-
+              {% set status = states(print_status_entity) %}
+              {% set file_name = states(file_name_entity)|default('Unknown file', true) %}
+              {% if status == 'homing' %}
+                🏠 Printer is homing
+              {% elif status == 'printing' %}
+                🖨️ Started printing: {{ file_name }}
+              {% elif status == 'paused' or status == 'pausing' %}
+                ⏸️ Print paused: {{ file_name }}
+              {% elif status == 'loading' %}
+                📥 Loading filament
+              {% elif status == 'dropping' %}
+                🔽 Platform dropping
+              {% elif status == 'lifting' %}
+                🔼 Platform lifting
+              {% elif status == 'file_checking' %}
+                📁 Checking print file
+              {% elif status == 'recovery' or status == 'printing_recovery' %}
+                🔄 Print recovery in progress
+              {% elif status == 'preheating' %}
+                🔥 Preheating for print
+              {% elif status == 'leveling' %}
+                📐 Bed leveling in progress
+              {% else %}
+                📊 Status: {{ status }}
+              {% endif %}
+            data:
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              group: "{{ notification_group }}"
+              channel: "{{ notification_group }}"
+              tag: "{{ notification_group }}_status"
+              alert_once: true
+              push:
+                interruption-level: passive
+
+      # Handle current status change notifications
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.entity_id == current_status_entity }}"
+          - condition: template
+            value_template: "{{ notify_device != '' }}"
+          - condition: template
+            value_template: "{{ enable_status_notifications }}"
+          - condition: template
+            value_template: "{{ states(current_status_entity) not in ['idle', 'printing', 'unknown', 'unavailable'] }}"
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "Machine Status Update"
+            message: >-
+              {% set status = states(current_status_entity) %}
+              {% set file_name = states(file_name_entity)|default('Unknown file', true) %}
+              {% if status == 'file_transferring' %}
+                📁 File transfer in progress
+              {% elif status == 'exposure_testing' %}
+                🔬 Exposure test running
+              {% elif status == 'devices_testing' %}
+                🔧 Device self-check running
+              {% elif status == 'leveling' %}
+                📐 Bed leveling in progress
+              {% elif status == 'loading_unloading' %}
+                📥📤 Loading/unloading filament
+              {% else %}
+                📊 Machine status: {{ status }}
+              {% endif %}
+            data:
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              group: "{{ notification_group }}"
+              channel: "{{ notification_group }}"
+              tag: "{{ notification_group }}_machine_status"
+              alert_once: true
+              push:
+                interruption-level: passive
+
+      # Handle critical error status reasons
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.entity_id == error_status_reason_entity }}"
+          - condition: template
+            value_template: "{{ notify_device != '' }}"
+          - condition: template
+            value_template: >-
+              {{ states(error_status_reason_entity) not in ['ok', 'none', 'unknown', 'unavailable'] }}
+        sequence:
+          - device_id: !input notify_device
+            domain: mobile_app
+            type: notify
+            title: "🚨 Critical Printer Error!"
+            message: >-
+              {% set error = states(error_status_reason_entity) %}
+              {% set file_name = states(file_name_entity)|default('current print', true) %}
+              {% if error == 'filament_runout' %}
+                🧵 Filament runout detected during {{ file_name }}! Please load new filament.
+              {% elif error == 'filament_about_to_runout' %}
+                ⚠️ Filament runout imminent for {{ file_name }}! Please prepare new filament.
+              {% elif error == 'filament_jam' %}
+                🚫 Filament jam detected during {{ file_name }}! Please check the extruder.
+              {% elif error == 'temp_error' %}
+                🌡️ Temperature error detected! Please check nozzle and bed temperatures.
+              {% elif error == 'level_failed' %}
+                📐 Bed leveling failed! Please check the bed leveling system.
+              {% elif error == 'home_failed' or error == 'home_failed_x' or error == 'home_failed_y' or error == 'home_failed_z' %}
+                🏠 Homing failed! Please check the printer axes and endstops.
+              {% elif error == 'bed_adhesion_failed' %}
+                🛏️ Print detached from bed during {{ file_name }}!
+              {% elif error == 'move_abnormal' %}
+                ⚙️ Motor movement abnormality detected!
+              {% elif error == 'file_error' %}
+                📁 Print file error during {{ file_name }}!
+              {% elif error == 'udisk_remove' %}
+                💾 USB drive was removed during printing!
+              {% elif error == 'nozzle_temp_sensor_offline' %}
+                🌡️ Nozzle temperature sensor is offline!
+              {% elif error == 'bed_temp_sensor_offline' %}
+                🌡️ Bed temperature sensor is offline!
+              {% elif error == 'camera_error' %}
+                📷 Camera connection error!
+              {% elif error == 'network_error' %}
+                🌐 Network connection error!
+              {% elif error == 'server_connect_failed' %}
+                🖥️ Server connection failed!
+              {% elif error == 'disconnect_app' %}
+                📱 Controlling app disconnected during print!
+              {% else %}
+                ⚠️ Error: {{ error }}
+              {% endif %}
+            data:
+              image: "{{ ('/api/camera_proxy/' ~ camera_entity) if (camera_entity|default('', true)) != '' else '' }}"
+              url: "{{ dashboard_url }}"
+              clickAction: "{{ dashboard_url }}"
+              group: "{{ notification_group }}"
+              channel: "{{ notification_group }}"
+              tag: "{{ notification_group }}_critical_error"
+              sticky: true
+              alert_once: false
+              push:
+                interruption-level: time-sensitive
